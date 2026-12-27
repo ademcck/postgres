@@ -1,0 +1,63 @@
+// Where the database is and how it is reached, read from an address such as postgres://ada:password@db.example.com/shop
+pub struct Address {
+    host: str
+    port: int
+    user: str
+    database: str
+    /// A function, so that printing it does not show the password
+    password: fn() -> str
+    /// Encrypt the connection and check who the server is?
+    tls: bool
+    /// Certificates to trust in place of the usual ones, as PEM text
+    trust: str
+    /// How the program is named in the lists of the server
+    program: str
+    /// Other settings for the server, as it reads them
+    options: str
+
+    /// Does the connection stay on this computer?
+    fn is_local(self) -> bool => is_local(self.host)
+    /// The file through which a database on this computer can be reached (Linux and Mac)
+    fn file(self) -> str => "{self.host}/.s.PGSQL.{self.port}"
+}
+fn is_local(host: str) -> bool => host == "localhost" || host == "127.0.0.1" || host == "::1" || host.starts_with("/")
+
+/// Names that other tools add to the address. They mean nothing here.
+const SKIPPED = ["pgbouncer", "channel_binding", "target_session_attrs", "gssencmode", "supa"]
+
+/// The errors never repeat the address, because the password is in it.
+pub fn parse(text: str, trust: str) -> Address! {
+    let given = text.trim()
+    if !given.starts_with("postgres://") && !given.starts_with("postgresql://") { fail "postgres: the address has to look like postgres://user:password@host/database" }
+    // Without a host the database is on this computer.
+    let full = given.replace_first("@/", "@localhost/").replace_first("@:", "@localhost:").replace_first(":///", "://localhost/")
+    let u = url.parse(full) or fail "postgres: the address cannot be read. If the password has characters such as @ : / ? # or %, write it with url.encode(password)"
+    let mut program = "kolay"
+    let mut options = ""
+    let mut mode = ""
+    let mut host = u.host.strip("[]")
+    for name, value in u.query {
+        match name {
+            "sslmode" => mode = value
+            "application_name" => program = value
+            "options" => options = value
+            "host" => host = value
+            "sslrootcert" if value == "system" => {}
+            "sslrootcert" => fail "postgres: give the certificate itself instead of sslrootcert: postgres.open(url, trust: fs.read(\"ca.pem\")?)"
+            n if SKIPPED.contains(n) => {}
+            _ => fail "postgres: the address has the unknown setting '{name}'"
+        }
+    }
+    host = if host == "" { "localhost" } else { url.decode(host) or host }
+    let tls = match mode {
+        "disable" => false
+        "require" | "verify-ca" | "verify-full" => true
+        "" | "prefer" | "allow" => !is_local(host) || trust != ""
+        _ => fail "postgres: sslmode can be disable or require"
+    }
+    let user = if u.user == "" { "postgres" } else { u.user }
+    let database = url.decode(u.path.remove_prefix("/")) or ""
+    let password = u.password
+    let secret: fn() -> str = () => password
+    return Address(host: host, port: u.port or 5432, user: user, database: if database == "" { user } else { database }, password: secret, tls: tls && !host.starts_with("/"), trust: trust, program: program, options: options)
+}

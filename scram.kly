@@ -1,0 +1,66 @@
+// Signing in with a password that is never sent (SCRAM-SHA-256, RFC 5802 and 7677). Both sides prove that they know it.
+pub struct Proof {
+    /// What is sent to the server
+    answer: str
+    /// What the server has to answer, if it is the right one
+    expected: str
+}
+
+const BLOCK = 64
+/// More rounds than this only keep the program busy.
+const MOST_ROUNDS = 1_000_000
+
+fn sha(data: List<byte>) -> List<byte> => bytes.from_hex(hash.of(data)) or []
+fn mixed(key: List<byte>, with: int) -> List<byte> => (0..BLOCK).map(i => byte(with.bit_xor(if i < key.len() { int(key[i]) } else { 0 })))
+fn joined(a: List<byte>, b: List<byte>) -> List<byte> {
+    let mut all = a.clone()
+    all.extend(b)
+    return all
+}
+fn xor(a: List<byte>, b: List<byte>) -> List<byte> => (0..a.len()).map(i => {
+    let n = int(a[i])
+    byte(n.bit_xor(int(b[i])))
+})
+
+/// A key that is ready to sign
+struct Signer {
+    inner: List<byte>
+    outer: List<byte>
+    fn sign(self, data: List<byte>) -> List<byte> => sha(joined(self.outer, sha(joined(self.inner, data))))
+}
+fn signer(key: List<byte>) -> Signer {
+    let short = if key.len() > BLOCK { sha(key) } else { key.clone() }
+    return Signer(inner: mixed(short, 0x36), outer: mixed(short, 0x5c))
+}
+
+fn salted(password: str, salt: List<byte>, rounds: int) -> List<byte> {
+    let s = signer(password.to_bytes())
+    let mut last = s.sign(joined(salt, bytes.from_int(1, 4, big: true)))
+    let mut all = last.map(b => int(b))
+    for round in 1..rounds {
+        last = s.sign(last)
+        for i, b in last { all[i] = all[i].bit_xor(int(b)) }
+    }
+    return all.map(n => byte(n))
+}
+
+pub fn nonce() -> str => base64.encode_bytes(crypto.random_bytes(18))
+pub fn first(nonce: str) -> str => "n=,r={nonce}"
+
+/// Answers the question of the server. 'nonce' is what this side sent.
+pub fn prove(password: str, nonce: str, question: str) -> Proof! {
+    let parts = question.split(",")
+    let part: fn(str) -> str = name => (parts.find(p => p.starts_with(name)) or name).remove_prefix(name)
+    let whole = part("r=")
+    if !whole.starts_with(nonce) || whole.len() <= nonce.len() { fail "the server did not follow the rules of signing in" }
+    let salt = base64.decode_bytes(part("s="))?
+    let rounds = part("i=").to_int()?
+    if rounds < 1 || rounds > MOST_ROUNDS || salt.is_empty() { fail "the server did not follow the rules of signing in" }
+    let end = "c=biws,r={whole}"
+    let all = "{first(nonce)},{question},{end}".to_bytes()
+    let key = signer(salted(password, salt, rounds))
+    let client = key.sign("Client Key".to_bytes())
+    let proof = xor(client, signer(sha(client)).sign(all))
+    let server = signer(key.sign("Server Key".to_bytes())).sign(all)
+    return Proof(answer: "{end},p={base64.encode_bytes(proof)}", expected: "v={base64.encode_bytes(server)}")
+}

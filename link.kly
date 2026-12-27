@@ -1,0 +1,408 @@
+// One connection to the server: signing in, sending commands and reading the answers (protocol 3.0).
+import address
+import scram
+
+pub struct Column { name: str, kind: int }
+pub struct Answer {
+    columns: List<Column> = []
+    /// The values as the server writes them, none is null
+    rows: List<List<str?>> = []
+    /// How many rows were changed
+    changed: int = 0
+}
+struct Problem {
+    text: str = ""
+    code: str = ""
+}
+struct Message { kind: str, data: List<byte> }
+
+const VERSION = 196608
+const ASK_TLS = 80877103
+const CANCEL = 80877102
+/// Remembering the types of more queries than this would only fill the memory.
+const KNOWN = 500
+const LATE = "nothing came in time"
+
+fn put(mut out: List<byte>, n: int, size: int) => out.extend(bytes.from_int(n, size, big: true))
+fn put_text(mut out: List<byte>, text: str) {
+    out.extend(text.to_bytes())
+    out.push(byte(0))
+}
+fn message(mut out: List<byte>, kind: str, body: List<byte>) {
+    out.extend(kind.to_bytes())
+    put(mut out, body.len() + 4, 4)
+    out.extend(body)
+}
+
+/// Reads the parts of a message one after the other
+struct Reader {
+    data: List<byte>
+    at: int = 0
+
+    fn int(mut self, size: int) -> int! {
+        let n = bytes.to_int(self.data, self.at, size, big: true, signed: true)?
+        self.at += size
+        return n
+    }
+    fn text(mut self) -> str! {
+        let mut end = self.at
+        while end < self.data.len() && self.data[end] != byte(0) { end += 1 }
+        let t = self.data.slice(self.at, end).to_text()?
+        self.at = end + 1
+        return t
+    }
+    fn piece(mut self, size: int) -> str! {
+        let t = self.data.slice(self.at, self.at + size).to_text()?
+        self.at += size
+        return t
+    }
+}
+
+fn problem(data: List<byte>, sql: str) -> Problem! {
+    let mut r = Reader(data: data.clone())
+    let mut all: Map<str, str> = [:]
+    while r.at < r.data.len() && r.data[r.at] != byte(0) {
+        let name = r.piece(1)?
+        all[name] = r.text()?
+    }
+    let code = all.get("C") or ""
+    let mut text = all.get("M") or "the server reported an error"
+    // The details ("D") are left out, because they repeat what is stored in the row.
+    if let hint = all.get("H") { text = "{text}. {hint}" }
+    let place = (all.get("P") or "").to_int() or 0
+    if place > 0 && sql != "" {
+        let from = sql.slice(place - 1)
+        if !from.is_blank() { text = "{text}, in: {from.lines()[0].slice(0, 60)}" }
+    }
+    return Problem(text: "postgres: {text} ({code})", code: code)
+}
+
+pub struct Link {
+    c: net.Connection
+    at: address.Address
+    /// Needed to stop a command that takes too long
+    pid: int = 0
+    secret: int = 0
+    /// "I" outside of a transaction, "T" inside, "E" inside after an error
+    state: str = "I"
+    /// Nothing can be sent any more
+    dead: bool = false
+    /// The types of the values of the queries that were asked before
+    types: Map<str, List<int>> = [:]
+    used: float = 0.0
+    /// Was the last command sent in steps (parse, bind, execute) and not as a script?
+    steps: bool = true
+
+    fn receive(mut self) -> Message! {
+        let head = self.c.read_exact(5) or { return self.lost() }
+        let size = bytes.to_int(head, 1, 4, big: true)? - 4
+        if size < 0 || size > 1_100_000_000 { return self.lost() }
+        let data = self.c.read_exact(size) or { return self.lost() }
+        return Message(kind: head.slice(0, 1).to_text() or "?", data: data)
+    }
+    fn lost(mut self) -> Message! {
+        self.dead = true
+        self.c.close()
+        fail "postgres: the connection was lost"
+    }
+    fn send(mut self, data: List<byte>) -> void! {
+        match self.c.send_bytes(data) {
+            ok(_) => {}
+            err(e) => {
+                self.dead = true
+                fail "postgres: the connection was lost"
+            }
+        }
+    }
+    /// Reads answers until the server is ready for the next command. After an error the rest is still read.
+    /// With 'late' the server is told to stop when nothing comes for that many seconds.
+    fn finish(mut self, sql: str, late: float, mut types: List<int>, mut trouble: Problem) -> Answer! {
+        let mut out = Answer()
+        self.c.timeout(late)
+        while true {
+            let started = time.clock()
+            let m = self.receive() or {
+                if late > 0.0 && time.clock() - started >= late * 0.99 {
+                    cancel(self.at, self.pid, self.secret) or {}
+                    fail "postgres: there was no answer after {late} seconds, so the command was stopped. postgres.open(..., timeout: ...) changes how long to wait"
+                }
+                fail "postgres: the connection was lost"
+            }
+            match m.kind {
+                "D" => {
+                    let mut r = Reader(data: m.data.clone())
+                    let count = r.int(2)?
+                    let mut row: List<str?> = []
+                    for i in 0..count {
+                        let size = r.int(4)?
+                        row.push(if size < 0 { none } else { r.piece(size)? })
+                    }
+                    out.rows.push(row)
+                }
+                "T" => {
+                    let mut r = Reader(data: m.data.clone())
+                    let count = r.int(2)?
+                    out.columns.clear()
+                    out.rows.clear()
+                    for i in 0..count {
+                        let name = r.text()?
+                        r.at += 6
+                        let kind = r.int(4)?
+                        r.at += 8
+                        out.columns.push(Column(name: name, kind: kind))
+                    }
+                }
+                "t" => {
+                    let mut r = Reader(data: m.data.clone())
+                    let count = r.int(2)?
+                    types.clear()
+                    for i in 0..count { types.push(r.int(4)?) }
+                }
+                "C" => {
+                    let mut r = Reader(data: m.data.clone())
+                    let words = r.text()?.words()
+                    out.changed = if ["INSERT", "UPDATE", "DELETE", "MERGE"].contains(words[0]) { (words.last() or "").to_int() or 0 } else { 0 }
+                }
+                "E" => {
+                    if trouble.text == "" { trouble = problem(m.data, sql)? }
+                    // These end the connection, nothing more comes.
+                    if ["57P01", "57P02", "57P03", "25P03", "57P05"].contains(trouble.code) { self.dead = true }
+                    if self.dead { break }
+                }
+                "Z" => {
+                    self.state = m.data.to_text()?
+                    break
+                }
+                "G" => {
+                    if trouble.text == "" { trouble = Problem(text: "postgres: 'copy' cannot be used from here", code: "0A000") }
+                    let mut stop: List<byte> = []
+                    message(mut stop, "f", [byte(0)])
+                    // The server has skipped the one that came with the command.
+                    if self.steps { message(mut stop, "S", []) }
+                    self.send(stop)?
+                }
+                "H" => { if trouble.text == "" { trouble = Problem(text: "postgres: 'copy' cannot be used from here", code: "0A000") } }
+                _ => {}
+            }
+        }
+        self.used = time.clock()
+        if trouble.text != "" { fail trouble.text }
+        return out
+    }
+
+    /// Runs one command. 'encode' writes a value in the form of its type, which the server tells.
+    /// 'most' is how many rows are wanted, 0 is all.
+    fn ask(mut self, sql: str, values: List<str>, encode: fn(str, int) -> str?!, most: int, late: float) -> Answer! {
+        if sql.contains("\0") { fail "postgres: a query cannot contain the character 0" }
+        self.steps = true
+        let mut trouble = Problem()
+        let mut types: List<int> = []
+        let known = values.is_empty() || self.types.contains(sql)
+        if known { if !values.is_empty() { types = self.types[sql].clone() } } else {
+            let mut out: List<byte> = []
+            parse(mut out, sql, [])
+            message(mut out, "D", "S\0".to_bytes())
+            message(mut out, "S", [])
+            self.send(out)?
+            self.finish(sql, late, mut types, mut trouble)?
+            if types.len() != values.len() { fail "postgres: the query has {values.len()} values in \{}, but the database sees {types.len()}. A value cannot be inside quotes, and $1 cannot be written by hand" }
+            if self.types.len() >= KNOWN { self.types.clear() }
+            self.types[sql] = types.clone()
+        }
+        let mut body = "\0\0".to_bytes()
+        put(mut body, 0, 2)
+        put(mut body, values.len(), 2)
+        for i, v in values {
+            if let text = encode(v, types[i])? {
+                let data = text.to_bytes()
+                put(mut body, data.len(), 4)
+                body.extend(data)
+            } else { put(mut body, -1, 4) }
+        }
+        put(mut body, 0, 2)
+        let mut out: List<byte> = []
+        parse(mut out, sql, types)
+        message(mut out, "B", body)
+        message(mut out, "D", "P\0".to_bytes())
+        let mut run = "\0".to_bytes()
+        put(mut run, most, 4)
+        message(mut out, "E", run)
+        message(mut out, "S", [])
+        self.send(out)?
+        let before = self.state
+        let mut ignored: List<int> = []
+        match self.finish(sql, late, mut ignored, mut trouble) {
+            ok(a) => return a.clone()
+            err(e) => {
+                // The tables may have changed since the types were learned.
+                let stale = known && !values.is_empty() && trouble.code.starts_with("42")
+                self.types.remove(sql)
+                if !stale || before != "I" || self.dead { fail "{e}" }
+            }
+        }
+        return self.ask(sql, values, encode, most, late)?
+    }
+    /// Several commands separated by ';', without values
+    fn script(mut self, sql: str, late: float = 0.0) -> Answer! {
+        if sql.contains("\0") { fail "postgres: a query cannot contain the character 0" }
+        let mut out: List<byte> = []
+        let mut body: List<byte> = []
+        put_text(mut body, sql)
+        message(mut out, "Q", body)
+        self.steps = false
+        self.send(out)?
+        let mut ignored: List<int> = []
+        let mut trouble = Problem()
+        return self.finish(sql, late, mut ignored, mut trouble)?
+    }
+    /// Is somebody still there?
+    fn is_alive(mut self) -> bool {
+        if self.dead { return false }
+        let mut out: List<byte> = []
+        message(mut out, "S", [])
+        self.send(out) or { return false }
+        let mut ignored: List<int> = []
+        let mut trouble = Problem()
+        self.finish("", 5.0, mut ignored, mut trouble) or { return false }
+        return !self.dead
+    }
+    fn close(mut self) {
+        if !self.dead {
+            let mut out: List<byte> = []
+            message(mut out, "X", [])
+            self.send(out) or {}
+        }
+        self.dead = true
+        self.c.close()
+    }
+}
+fn parse(mut out: List<byte>, sql: str, types: List<int>) {
+    let mut body = "\0".to_bytes()
+    put_text(mut body, sql)
+    put(mut body, types.len(), 2)
+    for t in types { put(mut body, t, 4) }
+    message(mut out, "P", body)
+}
+
+/// The bare connection, encrypted if that is wanted
+fn reach(at: address.Address, wait: float) -> net.Connection! {
+    if at.host.starts_with("/") {
+        let c = net.connect_file(at.file()) or fail "postgres: no server answers at {at.file()}"
+        c.timeout(wait)
+        return c
+    }
+    let c = match net.connect(at.host, at.port, timeout: wait) {
+        ok(c) => c
+        err(e) => fail "postgres: {e}"
+    }
+    c.timeout(wait)
+    if !at.tls { return c }
+    let mut ask: List<byte> = []
+    put(mut ask, 8, 4)
+    put(mut ask, ASK_TLS, 4)
+    c.send_bytes(ask)?
+    // Exactly one byte is read. What an attacker might have put behind it is noticed by 'encrypt'.
+    let answer = c.read_exact(1) or fail "postgres: {at.host}:{at.port} did not answer. Is it a PostgreSQL server?"
+    if answer != "S".to_bytes() { fail "postgres: {at.host} does not offer an encrypted connection. If nobody else can read along, such as inside your own network, add ?sslmode=disable to the address" }
+    match c.encrypt(at.host, trust: at.trust) {
+        ok(_) => {}
+        err(e) => fail "postgres: no safe connection: {e}. If the server has a certificate of its own, give it with trust: fs.read(\"ca.pem\")?"
+    }
+    return c
+}
+fn cancel(at: address.Address, pid: int, secret: int) -> void! {
+    let c = reach(at, 5.0)?
+    let mut out: List<byte> = []
+    put(mut out, 16, 4)
+    put(mut out, CANCEL, 4)
+    put(mut out, pid, 4)
+    put(mut out, secret, 4)
+    c.send_bytes(out)?
+    // The server closes this connection when it has passed the wish on.
+    c.read(1) or []
+}
+
+pub fn open(at: address.Address, wait: float) -> Link! {
+    let mut l = Link(c: reach(at, wait)?, at: at.clone())
+    let mut body: List<byte> = []
+    put(mut body, VERSION, 4)
+    // A fixed language for dates and texts, whatever the server is set to.
+    let mut settings = ["user": at.user, "database": at.database, "client_encoding": "UTF8", "DateStyle": "ISO", "TimeZone": "UTC", "application_name": at.program]
+    if at.options != "" { settings["options"] = at.options }
+    for name, value in settings {
+        put_text(mut body, name)
+        put_text(mut body, value)
+    }
+    body.push(byte(0))
+    let mut start: List<byte> = []
+    put(mut start, body.len() + 4, 4)
+    start.extend(body)
+    l.send(start)?
+    sign_in(mut l)?
+    return l
+}
+
+/// Follows the server through the sign-in, until it is ready.
+fn sign_in(mut l: Link) -> void! {
+    let password = l.at.password
+    let nonce = scram.nonce()
+    let mut expected = ""
+    let mut proven = false
+    while true {
+        let m = l.receive()?
+        let mut r = Reader(data: m.data.clone())
+        match m.kind {
+            "R" => {
+                let step = r.int(4)?
+                if [3, 5, 10].contains(step) && password() == "" { fail "postgres: the server wants a password for the user '{l.at.user}'" }
+                match step {
+                    0 => { if expected != "" && !proven { fail "postgres: the server did not prove that it knows the password" } }
+                    3 => {
+                        if !l.at.tls && !l.at.is_local() { fail "postgres: the server wants the password as plain text over a connection that is not encrypted" }
+                        reply(mut l, "{password()}\0".to_bytes())?
+                    }
+                    5 => {
+                        let salt = r.data.slice(4, 8)
+                        let mut mix = hash.md5("{password()}{l.at.user}").to_bytes()
+                        mix.extend(salt)
+                        reply(mut l, "md5{hash.of(mix, "md5")}\0".to_bytes())?
+                    }
+                    10 => {
+                        let mut offers: List<str> = []
+                        while r.at < r.data.len() && r.data[r.at] != byte(0) { offers.push(r.text()?) }
+                        if !offers.contains("SCRAM-SHA-256") { fail "postgres: the server wants a way of signing in that is not known here: {offers.join(", ")}" }
+                        let first = "n,,{scram.first(nonce)}".to_bytes()
+                        let mut body = "SCRAM-SHA-256\0".to_bytes()
+                        put(mut body, first.len(), 4)
+                        body.extend(first)
+                        reply(mut l, body)?
+                    }
+                    11 => {
+                        let proof = scram.prove(password(), nonce, r.data.slice(4).to_text()?) or fail "postgres: signing in failed, the server did not follow the rules"
+                        expected = proof.expected
+                        reply(mut l, proof.answer.to_bytes())?
+                    }
+                    12 => {
+                        proven = expected != "" && crypto.equals(r.data.slice(4).to_text()?, expected)
+                        if !proven { fail "postgres: the server did not prove that it knows the password" }
+                    }
+                    _ => fail "postgres: the server wants a way of signing in that is not known here ({step})"
+                }
+            }
+            "K" => {
+                l.pid = r.int(4)?
+                l.secret = r.int(4)?
+            }
+            "E" => fail problem(m.data, "")?.text
+            "Z" => break
+            _ => {}
+        }
+    }
+    l.c.timeout(0.0)
+    l.used = time.clock()
+}
+fn reply(mut l: Link, data: List<byte>) -> void! {
+    let mut out: List<byte> = []
+    message(mut out, "p", data)
+    l.send(out)?
+}

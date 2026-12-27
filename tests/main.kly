@@ -1,0 +1,369 @@
+// Needs a server made with server.sh, which prints the settings to use. Then: kolay test main.kly
+import postgres
+
+const PASSWORD = "p@ss: %/ü"
+
+fn folder() -> str => env.get("POSTGRES_TEST") or stop("start a server with server.sh first")
+fn port() -> str => env.get("POSTGRES_PORT") or "5599"
+fn address(user: str = "tester", password: str = PASSWORD, host: str = "127.0.0.1", end: str = "") -> str => "postgres://{user}:{url.encode(password)}@{host}:{port()}/tests{end}"
+fn open(size: int = 10, timeout: float = 30.0, wait: float = 10.0) -> postgres.Db => postgres.open(address(), size: size, timeout: timeout, wait: wait) or stop("the test server cannot be reached")
+/// A table of its own for each test, because they may run at the same time
+fn fresh(db: postgres.Db, name: str, columns: str) {
+    match db.script("drop table if exists {name} cascade; create table {name} ({columns})") { ok(_) => {}, err(e) => stop("{e}") }
+}
+fn trouble<T>(r: T!) -> str => match r { ok(v) => "", err(e) => "{e}" }
+fn stopped(r: void!) -> str => match r { ok(_) => "", err(e) => "{e}" }
+
+struct User { id: int, name: str, age: int?, city: str = "nowhere" }
+enum Color { red, blue }
+struct Point { x: int, y: float }
+
+test "rows and values" {
+    let db = open()
+    fresh(db, "users", "id serial primary key, name text not null, age int, city text")
+    assert(db.insert("users", ["name": "Ada"])? == 1)
+    assert((db.insert("users", User(id: 7, name: "Bob", age: 41, city: "Paris")) or 0) == 7)
+    let all: List<User> = db.query("select * from users order by id")?
+    assert(all.len() == 2 && all[0].age == none && all[0].city == "nowhere" && all[1].age == 41)
+    let limit = 18
+    let older: List<User> = db.query("select * from users where age >= {limit}")?
+    assert(older.len() == 1)
+    let one: User = db.one("select * from users where id = {7}")?
+    assert(one.name == "Bob")
+    let nobody: User? = db.one("select * from users where id = {99}")?
+    assert(nobody == none)
+    let missing: User! = db.one("select * from users where id = {99}")
+    assert(trouble(missing) == "postgres: no row was found")
+    let pairs: List<(int, str)> = db.query("select id, name from users order by id")?
+    assert(pairs[1].1 == "Bob")
+    let names: List<str> = db.query("select name from users where name like {"%d%"}")?
+    assert(names == ["Ada"])
+    let count: int = db.one("select count(*) from users")?
+    assert(count == 2)
+    let sum: int = db.one("select sum(id::bigint) from users")?
+    assert(sum == 8)
+    let none_sum: int? = db.one("select sum(id) from users where false")?
+    assert(none_sum == none)
+    let map: Map<str, json.Value> = db.one("select id, name, age from users where id = 1")?
+    assert(json.stringify(map) == r"""{"id":1,"name":"Ada","age":null}""")
+    assert(db.run("update users set age = {1} where true")? == 2)
+    let nothing: int? = none
+    assert(db.run("update users set age = {nothing} where id = {7}")? == 1)
+    assert(db.run("delete from users where age is null")? == 1)
+    assert(db.tables()?.contains("users"))
+    let made: int = db.one("insert into users (name) values ({"Cy"}), ({"Di"}) returning id")?
+    assert(made == 2 || made == 8 || made == 3)
+    let left: int = db.one("select count(*) from users")?
+    assert(left == 3)
+}
+
+test "values never become a part of the query" {
+    let db = open()
+    fresh(db, "safe", "id serial primary key, t text")
+    let nasty = ["'; drop table safe; --", "\\'; drop table safe; --", "$1", "$2", "\{x}", "\"", "''", "\\", "a\nb", "%", "null", "NULL", "\{1,2}", "[1]", "true", "5", "", " ", "😀ü", "$$", "/*", "x41", "\\x41", "\{\"year\":1}"]
+    for t in nasty {
+        db.run("insert into safe (t) values ({t})")?
+        let back: str = db.one("select t from safe where t = {t}")?
+        assert(back == t)
+        db.insert("safe", ["t": t])?
+        let both: int = db.one("select count(*) from safe where t = {t}")?
+        assert(both == 2)
+        db.run("delete from safe")?
+        let list: List<str> = db.one("select {[t, t]}::text[]")?
+        assert(list == [t, t])
+        // The names of tables and columns are quoted too.
+        assert(trouble(db.insert(t, ["t": 1])) != "")
+        assert(trouble(db.insert("safe", [t: "1"])) != "" || t == "t")
+    }
+    assert(db.tables()?.contains("safe"))
+    let zero = "a\0b"
+    assert(trouble(db.run("insert into safe (t) values ({zero})")).contains("character 0"))
+    let list: List<str> = db.query("select '$1' where {1} = 2")?
+    assert(list.is_empty())
+    let hidden: List<int>! = db.query("select 1 -- {5}")
+    assert(trouble(hidden).contains("the query has 1 values"))
+    let raw: List<int> = db.raw("select 1 union select 2 order by 1")?
+    assert(raw == [1, 2])
+}
+
+test "exact numbers are never rounded" {
+    let db = open()
+    fresh(db, "money", "id int, price numeric(20, 4)")
+    db.run("insert into money values (1, {"1234567890123456.7891"}), (2, 5)")?
+    let price: str = db.one("select price from money where id = 1")?
+    assert(price == "1234567890123456.7891")
+    let bad: float! = db.one("select price from money where id = 1")
+    assert(trouble(bad).contains("exact number"))
+    let cut: int! = db.one("select price from money where id = 1")
+    assert(trouble(cut).contains("not a whole number"))
+    let whole: int = db.one("select price from money where id = 2")?
+    assert(whole == 5)
+    let asked: float = db.one("select price::float8 from money where id = 2")?
+    assert(asked == 5.0)
+    let any: json.Value = db.one("select price from money where id = 1")?
+    assert(any.to_text() == "1234567890123456.7891")
+    let large: int = db.one("select {9223372036854775807}::bigint")?
+    assert(large == 9223372036854775807)
+    let small: float = db.one("select {0.1}::float8")?
+    assert(small == 0.1)
+    let tiny: float = db.one("select {1.5e-300}::float8")?
+    assert(tiny == 1.5e-300)
+    let too_large: int! = db.one("select 99999999999999999999::numeric")
+    assert(trouble(too_large) != "")
+    let nan: float! = db.one("select 'NaN'::float8")
+    assert(trouble(nan).contains("NaN"))
+    let nan_text: str = db.one("select 'NaN'::numeric")?
+    assert(nan_text == "NaN")
+}
+
+test "dates" {
+    let db = open()
+    fresh(db, "days", "id int, d date, t timestamp, z timestamptz")
+    let when = date.new(2026, 7, 1, 1, 30, 5, zone: "Europe/Istanbul")?
+    db.run("insert into days values (1, {when}, {when}, {when})")?
+    let (d, t, z) = days(db)?
+    assert(d.format("%Y-%m-%d") == "2026-07-01")
+    assert(t.is_same(when) && z.is_same(when))
+    assert(z.to_zone("Europe/Istanbul")?.hour == 1)
+    let text: str = db.one("select z from days")?
+    assert(text == "2026-06-30 22:30:05+00")
+    let found: int = db.one("select count(*) from days where z = {when} and z > {when.add(seconds: -1)}")?
+    assert(found == 1)
+    let fine: date.Date = db.one("select '2026-01-02 03:04:05.123456+02'::timestamptz")?
+    assert(fine.nanosecond == 123456000 && fine.hour == 1)
+    let never: date.Date! = db.one("select 'infinity'::timestamptz")
+    assert(trouble(never).contains("infinity"))
+    let empty: date.Date? = db.one("select null::date")?
+    assert(empty == none)
+    let old: date.Date = db.one("select {date.new(33, 1, 2)?}::date")?
+    assert(old.year == 33)
+}
+fn days(db: postgres.Db) -> (date.Date, date.Date, date.Date)! => db.one("select d, t, z from days")?
+
+struct Everything {
+    b: bool
+    small: int
+    f: float
+    real: float
+    data: List<byte>
+    u: str
+    j: Point
+    points: List<Point>
+    free: json.Value
+    ints: List<int>
+    texts: List<str?>
+    nested: List<List<int>>
+    mood: Color
+    moods: List<Color>
+    amounts: List<str>
+    times: List<date.Date>
+    flags: List<bool>
+}
+test "every kind of column" {
+    let db = open()
+    db.script("drop type if exists mood cascade; create type mood as enum ('red', 'blue')")?
+    fresh(db, "kinds", "b bool, small smallint, f float8, real float4, data bytea, u uuid, j jsonb, points json, free jsonb, ints int[], texts text[], nested int[], mood mood, moods mood[], amounts numeric[], times timestamptz[], flags bool[]")
+    let e = Everything(b: true, small: -3, f: 1e300, real: 0.5, data: [0, 1, 255, 92, 120].map(n => byte(n)), u: "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", j: Point(x: 1, y: 2.5), points: [Point(x: 1, y: 2.5)], free: json.value("just \"text\""), ints: [1, -2], texts: ["a,b", none, "NULL", "", "q\"\\\{}", " "], nested: [[1, 2], [3, 4]], mood: Color.blue, moods: [Color.red, Color.blue], amounts: ["1.10", "2"], times: [date.new(2026, 1, 2, zone: "UTC")?], flags: [true, false])
+    db.insert("kinds", e)?
+    let back: Everything = db.one("select * from kinds")?
+    assert(json.stringify(back) == json.stringify(e))
+    db.run("delete from kinds")?
+    db.run("insert into kinds (data, j, ints, moods) values ({e.data}, {e.j}, {e.ints}, {e.moods})")?
+    let data: List<byte> = db.one("select data from kinds")?
+    assert(data == e.data)
+    let chosen: List<int> = db.query("select x from unnest({[1, 2, 3]}::int[]) x where x = any({[2, 3]})")?
+    assert(chosen == [2, 3])
+    let empty: List<int> = db.one("select '\{}'::int[]")?
+    assert(empty.is_empty())
+    let shifted: List<int> = db.one("select '[0:1]=\{5,6}'::int[]")?
+    assert(shifted == [5, 6])
+    let agg: List<Point> = db.one("select json_agg(p) from (values (1, 2.5::float8)) p(x, y)")?
+    assert(agg[0].x == 1)
+    let text_bytes = "x".to_bytes()
+    assert(trouble(db.run("insert into kinds (u) values ({text_bytes})")).contains("bytea"))
+}
+
+test "errors" {
+    let db = open()
+    fresh(db, "once", "name text primary key, secret text")
+    db.run("insert into once values ({"a"}, {"hidden-1"})")?
+    let twice = trouble(db.run("insert into once values ({"a"}, {"hidden-2"})"))
+    assert(postgres.code(twice) == "23505" && twice.contains("once_pkey") && !twice.contains("hidden"))
+    let wrong = trouble(db.run("update once sett name = 'x'"))
+    assert(postgres.code(wrong) == "42601" && wrong.contains("in: name = 'x'"))
+    assert(postgres.code("other") == "")
+    let columns: List<int>! = db.query("select 1, 2")
+    assert(trouble(columns).contains("2 columns"))
+    let count: List<(int, int)>! = db.query("select 1")
+    assert(trouble(count).contains("1 columns, but 2"))
+    let kind: int! = db.one("select 'abc'")
+    assert(trouble(kind).starts_with("postgres: "))
+    assert(trouble(db.run("copy once from stdin")).contains("copy"))
+    assert(stopped(db.script("copy once from stdin")).contains("copy"))
+    assert(trouble(db.run("copy once to stdout")).contains("copy"))
+    // Everything still works afterwards.
+    let fine: int = db.one("select 1")?
+    assert(fine == 1)
+}
+
+test "a table that changes while its queries are remembered" {
+    let db = open(size: 1)
+    fresh(db, "moving", "a int")
+    let one = 1
+    db.run("insert into moving values ({one})")?
+    let before: int = db.one("select count(*) from moving where a = {one}")?
+    db.script("alter table moving alter a type text")?
+    let after: int = db.one("select count(*) from moving where a = {one}")?
+    assert(before == 1 && after == 1)
+}
+
+test "transactions" {
+    let db = open(size: 3)
+    fresh(db, "accounts", "id int primary key, amount int check (amount >= 0)")
+    db.transaction(t => {
+        t.insert("accounts", (["id": 1, "amount": 10]))?
+        t.insert("accounts", (["id": 2, "amount": 0]))?
+    })?
+    let failed = db.transaction(t => {
+        t.run("update accounts set amount = amount + 50 where id = 2")?
+        t.run("update accounts set amount = amount - 50 where id = 1")?
+    })
+    assert(postgres.code(stopped(failed)) == "23514")
+    let own = db.transaction(t => {
+        t.run("delete from accounts")?
+        fail "changed my mind"
+    })
+    assert(stopped(own) == "changed my mind")
+    let amounts: List<int> = db.query("select amount from accounts order by id")?
+    assert(amounts == [10, 0])
+    // An error that was passed over does not count as success.
+    let swallowed = db.transaction(t => {
+        t.run("delete from accounts")?
+        t.run("this is wrong") or 0
+    })
+    assert(stopped(swallowed).contains("not kept"))
+    let mut seen = 0
+    db.transaction(t => {
+        seen = t.one("select count(*) from accounts")?
+    })?
+    assert(seen == 2)
+    assert(trouble(db.run("begin")).contains("db.transaction"))
+    assert(stopped(db.script("begin; delete from accounts")).contains("db.transaction"))
+    for i in 0..5 {
+        let n: int = db.one("select count(*) from accounts")?
+        assert(n == 2)
+    }
+    assert(stopped(db.script("delete from accounts; select 1/0")) != "")
+    let still: int = db.one("select count(*) from accounts")?
+    assert(still == 2)
+}
+
+test "one database for all parts of a program" {
+    let db = open()
+    let first: fn() -> int! = () => db.one("select 1")?
+    let second: fn() -> int! = () => db.one("select 2")?
+    let own: int = db.one("select 3")?
+    assert(first()? + second()? + own == 6)
+}
+
+test "many tasks at the same time" {
+    let db = open(size: 5)
+    fresh(db, "busy", "n int")
+    let done = (0..200).to_list().parallel_map(i => {
+        let n: int! = db.one("select {i}::int + pg_sleep(0.002)::text::int4 * 0")
+        db.run("insert into busy values ({i})") or -1
+    })
+    let sum: int = db.one("select sum(n) from busy")?
+    assert(sum == 19900 && done.all(n => n == 1))
+    let open: int = db.one("select count(*) from pg_stat_activity where query like '%busy%'")?
+    assert(open <= 6)
+}
+
+test "waiting has an end" {
+    let db = open(size: 1, timeout: 0.5, wait: 0.5)
+    let start = time.clock()
+    let slow = trouble(db.run("select pg_sleep(20), 'kolay-slow'"))
+    assert(slow.contains("0.5 seconds") && time.clock() - start < 5.0)
+    time.sleep(0.3)
+    let running: int = db.one("select count(*) from pg_stat_activity where state = 'active' and query like '%kolay-slow%' and pid <> pg_backend_pid()")?
+    assert(running == 0)
+    let full = db.transaction(t => {
+        let other = trouble(db.run("select 1"))
+        assert(other.contains("all 1 connections were busy"))
+    })
+    assert(stopped(full) == "")
+    db.close()
+    assert(trouble(db.run("select 1")).contains("closed"))
+}
+
+test "a lost connection is replaced" {
+    let db = open(size: 1)
+    let other = open(size: 1)
+    let pid: int = db.one("select pg_backend_pid()")?
+    other.run("select pg_terminate_backend({pid})")?
+    time.sleep(0.2)
+    assert(trouble(db.run("select 1")) != "")
+    let new: int = db.one("select pg_backend_pid()")?
+    assert(new != pid)
+}
+
+test "signing in" {
+    let safe = fs.read("{folder()}/ca.pem")?
+    let other = fs.read("{folder()}/other.pem")?
+    for user, password in ["old_md5": "md5", "old_plain": "plain"] {
+        let db = postgres.open(address(user: user, password: password))?
+        let me: str = db.one("select current_user")?
+        assert(me == user)
+        db.close()
+    }
+    let named = postgres.open(address(end: "?application_name=my%20shop&options=-c%20search_path%3Dpg_catalog"))?
+    let both: (str, str) = named.one("select current_setting('application_name'), current_setting('search_path')")?
+    assert(both.0 == "my shop" && both.1 == "pg_catalog")
+    if env.os() != "windows" {
+        let file = postgres.open("postgres://tester:{url.encode(PASSWORD)}@{url.encode(folder())}:{port()}/tests")?
+        let same = postgres.open("postgres://tester:{url.encode(PASSWORD)}@:{port()}/tests?host={url.encode(folder())}")?
+        let local: bool = same.one("select inet_client_addr() is null")?
+        assert(local)
+    }
+    // Encrypted, with the certificate of the server checked
+    let tls = postgres.open(address(user: "only_tls", password: "tls", host: "localhost", end: "?sslmode=require&channel_binding=require"), trust: safe)?
+    let on: bool = tls.one("select ssl from pg_stat_ssl where pid = pg_backend_pid()")?
+    assert(on)
+    let big: str = tls.one("select repeat('ü', 3000000)")?
+    assert(big.len() == 3000000)
+    tls.close()
+    for why in [
+        trouble(postgres.open(address(host: "localhost", end: "?sslmode=require"))),
+        trouble(postgres.open(address(host: "localhost"), trust: other)),
+        trouble(postgres.open(address(host: "127.0.0.1"), trust: safe)),
+    ] { assert(why.contains("no safe connection")) }
+    assert(trouble(postgres.open(address(user: "only_tls", password: "tls", end: "?sslmode=disable"))) != "")
+}
+
+test "the password stays secret" {
+    let wrong = "secret-wrong-1"
+    for why in [
+        trouble(postgres.open(address(password: wrong))),
+        trouble(postgres.open(address(password: wrong, host: "no-such-host.invalid"))),
+        trouble(postgres.open(address(password: wrong, end: "?what={wrong}"))),
+        trouble(postgres.open("postgres://a:{wrong}/@b:x:y/c")),
+        trouble(postgres.open("mysql://a:{wrong}@b/c")),
+        trouble(postgres.open(address(user: "old_md5", password: wrong))),
+    ] { assert(why.starts_with("postgres: ") && !why.contains(wrong)) }
+    assert(postgres.code(trouble(postgres.open(address(password: wrong)))) == "28P01")
+    let db = open()
+    assert(!"{db}".contains("p@ss"))
+    db.transaction(t => assert(!"{t}".contains("p@ss")))?
+}
+
+test "steps" {
+    let db = open()
+    db.script("drop table if exists _steps, step_notes")?
+    let first = ["create table step_notes (id serial primary key, t text)"]
+    assert(db.migrate(first)? == 1 && db.migrate(first)? == 0)
+    assert(db.migrate(["create table step_notes (id serial primary key, t text)", "alter table step_notes add done bool"])? == 1)
+    assert(trouble(db.migrate(first)).contains("newer version"))
+    assert(trouble(db.migrate(["create table other (id int)", "x"])).contains("was changed"))
+    assert(trouble(db.migrate(["create table bad (id int)", "wrong"], name: "b")).contains("step 2 of 'b' failed"))
+    assert(!db.tables()?.contains("bad"))
+}

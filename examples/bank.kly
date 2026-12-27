@@ -1,0 +1,24 @@
+// Money that moves from one account to another, or does not move at all: kolay run bank.kly
+import postgres
+
+fn send(db: postgres.Db, from: str, to: str, sum: str) -> void! {
+    db.transaction(t => {
+        t.run("update accounts set amount = amount - {sum} where name = {from}")?
+        t.run("update accounts set amount = amount + {sum} where name = {to}")?
+    })?
+}
+
+let db = postgres.open()?
+db.migrate(["create table accounts (name text primary key, amount numeric(12, 2) not null check (amount >= 0))"], name: "bank")?
+db.run("delete from accounts")?
+db.insert("accounts", ["name": "Ada", "amount": "100.10"])?
+db.insert("accounts", ["name": "Bob", "amount": "0.20"])?
+
+send(db, "Ada", "Bob", "0.10")?
+match send(db, "Ada", "Bob", "500") {
+    ok(_) => print("sent")
+    err(e) => print(if postgres.code("{e}") == "23514" { "Ada has too little" } else { "{e}" })
+}
+// numeric is exact, so it is read as text
+let all: List<(str, str)> = db.query("select name, amount from accounts order by name")?
+for (name, amount) in all { print("{name}: {amount}") }

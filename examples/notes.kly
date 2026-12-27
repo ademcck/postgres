@@ -1,0 +1,22 @@
+// A small web server that keeps notes. Put DATABASE_URL=postgres://... into a file named .env, then: kolay run notes.kly
+import postgres
+
+struct Note { id: int, text: str, at: date.Date }
+struct New { text: str }
+
+fn answer(db: postgres.Db, req: http.Request) -> http.Response! {
+    if req.path != "/notes" { return http.Response(body: "not found", status: 404) }
+    if req.method == "POST" {
+        let new: New = json.parse(req.body) or return http.Response(body: "send \{\"text\": \"...\"}", status: 400)
+        let id = db.insert("notes", new)?
+        return http.json(json.stringify(["id": id]), status: 201)
+    }
+    let word = "%{req.query("q") or ""}%"
+    let notes: List<Note> = db.query("select * from notes where text ilike {word} order by id desc limit 50")?
+    return http.json(json.stringify(notes))
+}
+
+let db = postgres.open()?
+db.migrate(["create table notes (id bigint generated always as identity primary key, text text not null, at timestamptz not null default now())"])?
+print("http://localhost:8080/notes")
+http.serve(8080, req => answer(db, req))?

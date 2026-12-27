@@ -1,0 +1,263 @@
+// Between the values of a program and those of the database. Nothing is rounded or cut off here without being asked for.
+import link
+
+/// What a type of the program looks like, as far as a column needs it
+pub struct Want {
+    /// "int", "float", "bool", "str", "bytes", "date", "any", "list", "tuple", "map", "struct", or "other" for enums
+    kind: str
+    /// May it be none?
+    maybe: bool = false
+    /// The items of a list or a tuple, the values of a map
+    inner: List<Want> = []
+    /// The fields of a struct
+    fields: Map<str, Want> = [:]
+}
+
+/// Reads json.schema(T).
+pub fn want(schema: json.Value) -> Want => look(schema, schema.get("$defs").to_map(), 0)
+fn look(v: json.Value, names: Map<str, json.Value>, depth: int) -> Want {
+    if let to = v.get("$ref").to_text() {
+        let name = to.remove_prefix("#/$defs/")
+        if !names.contains(name) { return Want(kind: "other") }
+        let form = names[name].clone()
+        let fields = form.get("properties").to_map()
+        if form.get("type").to_text() != "object" { return Want(kind: "other") }
+        if name == "Date" && fields.contains("nanosecond") && fields.contains("offset") { return Want(kind: "date") }
+        // A column never needs the fields of what is inside it, that is json.
+        if depth > 1 { return Want(kind: "struct") }
+        let mut all: Map<str, Want> = [:]
+        for f, t in fields { all[f] = look(t, names, depth + 1) }
+        return Want(kind: "struct", fields: all)
+    }
+    let any = v.get("anyOf").to_list()
+    if any.len() == 2 && any[1].get("type").to_text() == "null" {
+        let mut w = look(any[0], names, depth)
+        w.maybe = true
+        return w
+    }
+    let kind = v.get("type").to_text() or return Want(kind: if any.is_empty() { "any" } else { "other" })
+    return match kind {
+        "integer" => Want(kind: "int")
+        "number" => Want(kind: "float")
+        "boolean" => Want(kind: "bool")
+        "string" => Want(kind: "str")
+        "object" => Want(kind: "map", inner: [look(v.get("additionalProperties"), names, depth + 1)])
+        _ => {
+            let parts = v.get("prefixItems").to_list()
+            let item = v.get("items")
+            if !parts.is_empty() { Want(kind: "tuple", inner: parts.map(p => look(p, names, depth + 1))) }
+            else if item.get("maximum").to_int() == 255 { Want(kind: "bytes") }
+            else { Want(kind: "list", inner: [look(item, names, depth + 1)]) }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- the types of PostgreSQL, by their numbers
+
+const BOOL = 16
+const BYTEA = 17
+const NUMERIC = 1700
+const DATE = 1082
+const TIMESTAMP = 1114
+const TIMESTAMPTZ = 1184
+fn is_int(kind: int) -> bool => [20, 21, 23, 26].contains(kind)
+fn is_float(kind: int) -> bool => kind == 700 || kind == 701
+fn is_json(kind: int) -> bool => kind == 114 || kind == 3802
+fn is_time(kind: int) -> bool => [DATE, TIMESTAMP, TIMESTAMPTZ].contains(kind)
+fn is_text(kind: int) -> bool => [18, 19, 25, 1042, 1043, 705].contains(kind)
+/// The type of the items if this is an array, otherwise 0. Types that a database defines itself are not known here.
+fn item_of(kind: int) -> int => match kind {
+    1000 => BOOL, 1001 => BYTEA, 1005 => 21, 1007 => 23, 1016 => 20, 1028 => 26, 1009 => 25, 1015 => 1043, 1014 => 1042, 1002 => 18, 1003 => 19
+    1021 => 700, 1022 => 701, 1231 => NUMERIC, 199 => 114, 3807 => 3802, 1182 => DATE, 1115 => TIMESTAMP, 1185 => TIMESTAMPTZ
+    1183 => 1083, 1270 => 1266, 1187 => 1186, 2951 => 2950, 1041 => 869, 651 => 650, 1040 => 829, 791 => 790
+    _ => 0
+}
+
+// ---------------------------------------------------------------- to the database
+
+/// Writes a value, given as json, the way PostgreSQL reads the type 'kind'. none is null.
+pub fn encode(text: str, kind: int) -> str?! {
+    if text.starts_with("x") {
+        if kind != BYTEA { fail "postgres: bytes can only be stored in a column of the type bytea" }
+        return "\\{text}"
+    }
+    if text == "null" { return none }
+    if is_json(kind) { return text }
+    let first = text.slice(0, 1)
+    if first == "\"" {
+        let plain: str = json.parse(text)?
+        if plain.contains("\0") { fail "postgres: a text cannot contain the character 0" }
+        return plain
+    }
+    if first == "\{" && is_time(kind) { return moment(json.parse(text)?, kind)? }
+    if first == "[" {
+        let items: List<json.Value> = json.parse(text)?
+        if kind == BYTEA { return hex(items)? }
+        let item = item_of(kind)
+        // Types with high numbers were made in this database, such as a list of an enum.
+        if item != 0 || kind >= 16384 { return array(items, item)? }
+    }
+    return text
+}
+fn hex(items: List<json.Value>) -> str! {
+    let mut data: List<byte> = []
+    for v in items {
+        let n = v.to_int() or fail "postgres: only bytes can be stored in a column of the type bytea"
+        if n < 0 || n > 255 { fail "postgres: only bytes can be stored in a column of the type bytea" }
+        data.push(byte(n))
+    }
+    return "\\x{data.to_hex()}"
+}
+fn array(items: List<json.Value>, item: int) -> str! {
+    let mut parts: List<str> = []
+    for v in items {
+        let text = json.stringify(v)
+        if text.starts_with("[") && !is_json(item) && item != BYTEA { parts.push(array(v.to_list(), item)?) } else {
+            let one = encode(text, item)?
+            parts.push(if let t = one { "\"{t.replace("\\", "\\\\").replace("\"", "\\\"")}\"" } else { "NULL" })
+        }
+    }
+    return "\{{parts.join(",")}}"
+}
+/// A column with a time zone keeps the moment. One without gets the clock time in UTC, and is read back the same way.
+fn moment(d: date.Date, kind: int) -> str! {
+    if d.year < 1 { fail "postgres: dates before the year 1 cannot be stored from here" }
+    let day: fn(date.Date) -> str = x => "{"{x.year}".pad_left(4, "0")}-{"{x.month}".pad_left(2, "0")}-{"{x.day}".pad_left(2, "0")}"
+    if kind == DATE { return day(d) }
+    let u = d.to_zone("UTC")?
+    let clock = "{"{u.hour}".pad_left(2, "0")}:{"{u.minute}".pad_left(2, "0")}:{"{u.second}".pad_left(2, "0")}.{"{u.nanosecond}".pad_left(9, "0")}"
+    return "{day(u)} {clock}{if kind == TIMESTAMPTZ { "+00" } else { "" }}"
+}
+
+// ---------------------------------------------------------------- from the database
+
+/// Writes the rows as json that fits the wanted type.
+pub fn rows(a: link.Answer, w: Want) -> str! {
+    let mut out: List<str> = []
+    match w.kind {
+        "struct" | "map" => {
+            let mut wants: List<Want> = []
+            let mut names: List<str> = []
+            let mut places: List<int> = []
+            for i, c in a.columns {
+                if w.kind == "struct" && !w.fields.contains(c.name) { continue }
+                wants.push(if w.kind == "map" { w.inner[0].clone() } else { w.fields[c.name].clone() })
+                names.push("{json.stringify(c.name)}:")
+                places.push(i)
+            }
+            for row in a.rows {
+                let mut parts: List<str> = []
+                for k, i in places {
+                    let cell = value(row[i], a.columns[i].kind, wants[k], a.columns[i].name)?
+                    // An empty column of a struct counts as missing, so that the default of the field is used.
+                    if cell != "null" || w.kind == "map" { parts.push("{names[k]}{cell}") }
+                }
+                out.push("\{{parts.join(",")}}")
+            }
+        }
+        "tuple" => {
+            if w.inner.len() != a.columns.len() { fail "postgres: the query gives {a.columns.len()} columns, but {w.inner.len()} are expected" }
+            for row in a.rows {
+                let mut parts: List<str> = []
+                for i, cell in row { parts.push(value(cell, a.columns[i].kind, w.inner[i], a.columns[i].name)?) }
+                out.push("[{parts.join(",")}]")
+            }
+        }
+        _ => {
+            if a.columns.len() != 1 { fail "postgres: the query gives {a.columns.len()} columns, but the type holds one value; use a struct or a tuple" }
+            for row in a.rows { out.push(value(row[0], a.columns[0].kind, w, a.columns[0].name)?) }
+        }
+    }
+    return "[{out.join(",")}]"
+}
+
+/// One value as json
+fn value(cell: str?, kind: int, w: Want, name: str) -> str! {
+    let t = cell or return "null"
+    if is_json(kind) {
+        // A text inside json is a text. Anything else is given as it is written.
+        return if w.kind == "str" && !t.starts_with("\"") { json.stringify(t) } else { t }
+    }
+    if w.kind == "str" { return json.stringify(if kind == BOOL { "{t == "t"}" } else { t }) }
+    if kind == NUMERIC {
+        if w.kind == "int" { return whole(t, name)? }
+        if w.kind == "float" { fail "postgres: '{name}' is an exact number (numeric), a float could change it. Read it as str, or write {name}::float8 in the query if small differences do not matter" }
+    }
+    if is_float(kind) {
+        if ["NaN", "Infinity", "-Infinity"].contains(t) {
+            if w.kind == "any" { return json.stringify(t) }
+            fail "postgres: '{name}' is {t}, which can only be read as str"
+        }
+        return if w.kind == "int" { whole(t, name)? } else { t }
+    }
+    if is_int(kind) { return t }
+    if kind == BOOL { return "{t == "t"}" }
+    if kind == BYTEA {
+        if w.kind != "bytes" && w.kind != "any" { fail "postgres: '{name}' holds bytes, read it as List<byte>" }
+        return json.stringify(bytes.from_hex(t.remove_prefix("\\x"))?)
+    }
+    if is_time(kind) && w.kind == "date" { return instant(t, name)? }
+    let item = item_of(kind)
+    if item != 0 || (kind >= 16384 && w.kind == "list" && t.starts_with("\{")) {
+        return list(t, item, if w.kind == "list" { w.inner[0].clone() } else { Want(kind: "any") }, name)?
+    }
+    // Lists and structs that were stored in a text column are json there.
+    if is_text(kind) && (t.starts_with("\{") || t.starts_with("[")) && ["struct", "map", "list", "tuple", "bytes", "date", "other"].contains(w.kind) { return t }
+    return json.stringify(t)
+}
+/// A number that has to be whole, without its empty decimals
+fn whole(t: str, name: str) -> str! {
+    let (n, rest) = t.split_once(".") or (t, "")
+    if rest.strip("0") != "" || !n.remove_prefix("-").is_digits() { fail "postgres: '{name}' is {t}, which is not a whole number" }
+    return n
+}
+fn instant(t: str, name: str) -> str! {
+    let text = if t.contains(" ") { t.replace_first(" ", "T") } else { t }
+    let d = date.parse(text, zone: "UTC") or fail "postgres: '{name}' is {t}, which cannot be read as a date. Read it as str"
+    return json.stringify(if t.contains(" ") { d.to_zone("UTC")? } else { d })
+}
+
+/// Reads an array such as {1,NULL,"a \"b\""} or {{1,2},{3,4}}.
+fn list(t: str, item: int, w: Want, name: str) -> str! {
+    // Other first positions than 1 are written in front: [0:2]={1,2,3}
+    let text = if t.starts_with("[") { t.slice((t.index_of("=") or 0) + 1) } else { t }
+    let chars = text.chars()
+    let end = if item == 603 { ";" } else { "," }
+    let mut out: List<str> = []
+    let mut wants = [w.clone()]
+    let mut i = 0
+    while i < chars.len() {
+        let c = chars[i]
+        if c == "\{" {
+            out.push("[")
+            // Going deeper, the wanted type is the one of the items.
+            let now = wants[wants.len() - 1].clone()
+            wants.push(if out.len() > 1 && now.kind == "list" { now.inner[0].clone() } else { now.clone() })
+            i += 1
+        } else if c == "}" {
+            out.push("]")
+            wants.pop()
+            i += 1
+        } else if c == end {
+            out.push(",")
+            i += 1
+        } else {
+            let quoted = c == "\""
+            let mut piece: List<str> = []
+            if quoted { i += 1 }
+            while i < chars.len() {
+                let x = chars[i]
+                if quoted && x == "\"" { break }
+                if !quoted && (x == end || x == "}") { break }
+                if x == "\\" { i += 1 }
+                piece.push(chars[i])
+                i += 1
+            }
+            if quoted { i += 1 }
+            let text = piece.join("")
+            let cell: str? = if !quoted && text == "NULL" { none } else { text }
+            out.push(value(cell, item, wants[wants.len() - 1], name)?)
+        }
+    }
+    return out.join("")
+}

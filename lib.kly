@@ -1,0 +1,301 @@
+// postgres: talks to a PostgreSQL database in the way the built-in 'sqlite' does.
+import address
+import link
+import values
+
+/// How long a connection may rest before it is asked whether it still works
+const RESTED = 5.0
+/// The server ends a transaction that does nothing for this long, for example because the program around it crashed.
+const FORGOTTEN = 60.0
+
+/// Somebody is using a connection.
+struct Lease { id: int, busy: bool, since: float }
+struct Pool {
+    free: List<Shared<link.Link>> = []
+    leases: List<Lease> = []
+    next: int = 1
+    closed: bool = false
+}
+
+/// An open database. It keeps several connections, so many tasks can use it at the same time.
+pub struct Db {
+    at: address.Address
+    pool: Shared<Pool>
+    size: int
+    timeout: float
+    wait: float
+
+    /// Runs a command and gives the number of changed rows: db.run("delete from users where id = {id}")?
+    fn run(self, q: sql.Query) -> int! {
+        let s = self.take_one()?
+        let result: int! = s.run(q)
+        self.give_back(s)?
+        return result
+    }
+    /// The rows of a query. A struct is filled by the names of the columns, a tuple by their order, and a single column gives its value: let adults: List<User> = db.query("select * from users where age >= {limit}")?
+    fn query<T>(self, q: sql.Query) -> List<T>! {
+        let s = self.take_one()?
+        let result: List<T>! = s.query(q)
+        self.give_back(s)?
+        return result
+    }
+    /// The first row: let user: User = db.one("select * from users where id = {id}")? With T? it is none if there is no row, otherwise that is an error.
+    fn one<T>(self, q: sql.Query) -> T! {
+        let s = self.take_one()?
+        let result: T! = s.one(q)
+        self.give_back(s)?
+        return result
+    }
+    /// Like 'query' for a text made elsewhere. Never put values from outside into it.
+    fn raw<T>(self, text: str) -> List<T>! {
+        let s = self.take_one()?
+        let result: List<T>! = s.raw(text)
+        self.give_back(s)?
+        return result
+    }
+    /// Adds a struct or a map as a row and gives its number, if the table counts its rows, otherwise 0. Fields that are none are left to the database.
+    fn insert<T>(self, table: str, row: T) -> int! {
+        let s = self.take_one()?
+        let result: int! = s.insert(table, row)
+        self.give_back(s)?
+        return result
+    }
+    /// Runs several commands separated by ';', such as those that prepare the tables. All of them count, or none. There is no time limit.
+    fn script(self, text: str) -> void! {
+        let s = self.take_one()?
+        let result: void! = s.script(text)
+        self.give_back(s)?
+        return result
+    }
+    /// Makes changes that count together: db.transaction(t => { t.run("...")? })?
+    /// If the function fails, everything it changed through 't' is undone, and the error is passed on. Inside use 't' and not the database, which would take another connection.
+    fn transaction(self, work: fn(Session) -> void!) -> void! {
+        let s = self.take_one()?
+        let result = together(s, work)
+        self.give_back(s)?
+        return result
+    }
+    /// The names of the tables, with the schema in front if it is not the usual one.
+    fn tables(self) -> List<str>! => self.query("select case when schemaname = current_schema() then tablename else schemaname || '.' || tablename end from pg_tables where schemaname not in ('pg_catalog', 'information_schema') order by 1")?
+    /// Brings the tables up to date. Each step runs once, in its order, and is remembered in the database. Gives how many ran.
+    /// Never change a step that has run somewhere, add a new one at the end: db.migrate(["create table notes (...)", "alter table notes add column done bool"])?
+    fn migrate(self, steps: List<str>, name: str = "app") -> int! {
+        let mut ran = 0
+        self.transaction(t => {
+            // Several programs that start at once wait for each other here.
+            t.script("select pg_advisory_xact_lock(7236512); create table if not exists _steps (name text, n int, hash text, at timestamptz default now(), primary key (name, n))")?
+            let done: List<str> = t.query("select hash from _steps where name = {name} order by n")?
+            if done.len() > steps.len() { fail "postgres: the database knows {done.len()} steps of '{name}', but the program has only {steps.len()}. It was made by a newer version" }
+            for i, step in steps {
+                let mark = hash.sha256(step.words().join(" "))
+                if i < done.len() {
+                    if done[i] != mark { fail "postgres: step {i + 1} of '{name}' was changed after it had run. Put it back as it was and add a new step at the end" }
+                    continue
+                }
+                match t.script(step) {
+                    ok(_) => {}
+                    err(e) => fail "step {i + 1} of '{name}' failed: {e}"
+                }
+                t.run("insert into _steps (name, n, hash) values ({name}, {i}, {mark})")?
+                ran += 1
+            }
+        })?
+        return ran
+    }
+    /// Ends all connections that nobody is using, and the others when they are given back.
+    fn close(self) {
+        let free = self.pool.with(mut p => {
+            p.closed = true
+            let old = p.free.clone()
+            p.free.clear()
+            old
+        })
+        for l in free { l.with(mut x => x.close()) }
+    }
+
+    fn take_one(self) -> Session! {
+        let start = time.clock()
+        let mut pause = 0.001
+        while true {
+            let now = time.clock()
+            // A crashed task never gives its connection back. The server has ended its transaction by now.
+            let mut id = 0
+            let mut free: Shared<link.Link>? = none
+            self.pool.with(mut p => {
+                p.leases.remove_if(l => !l.busy && now - l.since > FORGOTTEN + 5.0)
+                if p.closed { id = -1 } else if p.leases.len() < self.size {
+                    p.next += 1
+                    id = p.next
+                    p.leases.push(Lease(id: id, busy: true, since: now))
+                    free = p.free.pop()
+                }
+            })
+            if id < 0 { fail "postgres: the database was closed" }
+            if id > 0 {
+                if let l = free {
+                    let works = l.with(mut x => time.clock() - x.used < RESTED || x.is_alive())
+                    if works { return Session(id: id, link: l, pool: self.pool, timeout: self.timeout) }
+                    l.with(mut x => x.close())
+                }
+                match link.open(self.at, self.wait) {
+                    ok(l) => return Session(id: id, link: Shared(l), pool: self.pool, timeout: self.timeout)
+                    err(e) => {
+                        self.pool.with(mut p => p.leases.remove_if(x => x.id == id))
+                        fail "{e}"
+                    }
+                }
+            }
+            if now - start > self.wait { fail "postgres: all {self.size} connections were busy for {self.wait} seconds. postgres.open(..., size: ...) allows more" }
+            time.sleep(pause)
+            pause = math.min(pause * 1.5, 0.02)
+        }
+    }
+    /// Takes a connection back. A transaction that is still open is undone, so that it does not reach the next one who gets it.
+    fn give_back(self, s: Session) -> void! {
+        let state = s.link.with(mut l => if l.dead { "" } else { l.state })
+        let open = state == "T" || state == "E"
+        if open { s.undo() }
+        let fine = s.link.with(mut l => !l.dead && l.state == "I")
+        let kept = self.pool.with(mut p => {
+            // If the lease is gone it was taken for forgotten.
+            let known = p.leases.any(x => x.id == s.id)
+            p.leases.remove_if(x => x.id == s.id)
+            let keep = known && fine && !p.closed
+            if keep { p.free.push(s.link.clone()) }
+            keep
+        })
+        if !kept { s.link.with(mut l => l.close()) }
+        if open { fail "postgres: a transaction cannot be started with 'begin', write db.transaction(t => \{ ... })" }
+    }
+}
+fn together(s: Session, work: fn(Session) -> void!) -> void! {
+    s.start()?
+    match work(s) {
+        ok(_) => s.end()?
+        err(e) => {
+            s.undo()
+            fail "{e}"
+        }
+    }
+}
+
+/// One connection that is used for one thing at a time. 'transaction' gives one to its function.
+pub struct Session {
+    id: int
+    link: Shared<link.Link>
+    pool: Shared<Pool>
+    timeout: float
+
+    /// Runs a command and gives the number of changed rows.
+    fn run(self, q: sql.Query) -> int! => self.ask(text_of(q), q.values, 0)?.changed
+    /// The rows of a query, see Db.query.
+    fn query<T>(self, q: sql.Query) -> List<T>! {
+        let form = values.want(json.schema(T))
+        return read(values.rows(self.ask(text_of(q), q.values, 0)?, form)?)?
+    }
+    /// The first row, see Db.one.
+    fn one<T>(self, q: sql.Query) -> T! {
+        let form = values.want(json.schema(T))
+        let answer = self.ask(text_of(q), q.values, 1)?
+        if answer.rows.is_empty() {
+            if !form.maybe { fail "postgres: no row was found" }
+            let nothing: T! = read("null")
+            return nothing
+        }
+        let text = values.rows(answer, form)?
+        let first: T! = read(text.slice(1, -1))
+        return first
+    }
+    /// Like 'query' for a text made elsewhere. Never put values from outside into it.
+    fn raw<T>(self, text: str) -> List<T>! => self.query(sql.Query(texts: [text], values: []))?
+    /// Adds a struct or a map as a row, see Db.insert.
+    fn insert<T>(self, table: str, row: T) -> int! {
+        let fields: Map<str, json.Value> = json.parse(json.stringify(row)) or fail "postgres: only a struct or a map can be inserted"
+        let mut names: List<str> = []
+        let mut given: List<str> = []
+        for name, v in fields {
+            if v.is_null() { continue }
+            names.push(quoted(name))
+            given.push(json.stringify(v))
+        }
+        let place = table.split(".").map(t => quoted(t)).join(".")
+        let id = self.counter(place)?
+        let end = if id == "" { "" } else { " returning {quoted(id)}" }
+        let text = if names.is_empty() { "insert into {place} default values{end}" } else { "insert into {place} ({names.join(", ")}) values ({(1..=names.len()).map(i => "${i}").join(", ")}){end}" }
+        let answer = self.ask(text, given, 0)?
+        if id == "" || answer.rows.is_empty() { return 0 }
+        return (answer.rows[0][0] or "").to_int() or 0
+    }
+    /// Runs several commands separated by ';'. There is no time limit.
+    fn script(self, text: str) -> void! {
+        self.busy(true)
+        let done = self.link.with(mut l => l.script(text))
+        self.busy(false)
+        done?
+    }
+
+    /// The column that numbers the rows of this table, or ""
+    fn counter(self, place: str) -> str! {
+        let found = self.ask("select a.attname from pg_index i join pg_attribute a on a.attrelid = i.indrelid and a.attnum = i.indkey[0] where i.indrelid = to_regclass($1) and i.indisprimary and i.indnkeyatts = 1 and a.atttypid in (20, 21, 23)", [json.stringify(place)], 0)?
+        return if found.rows.is_empty() { "" } else { found.rows[0][0] or "" }
+    }
+    fn ask(self, text: str, given: List<str>, most: int) -> link.Answer! {
+        self.busy(true)
+        let answer = self.link.with(mut l => l.ask(text, given, (v, kind) => values.encode(v, kind)?, most, self.timeout))
+        self.busy(false)
+        return answer?
+    }
+    fn busy(self, now: bool) => self.pool.with(mut p => {
+        for mut l in p.leases {
+            if l.id == self.id {
+                l.busy = now
+                l.since = time.clock()
+            }
+        }
+    })
+    fn start(self) -> void! {
+        self.script("begin; set local idle_in_transaction_session_timeout = {int(FORGOTTEN * 1000.0)}")?
+    }
+    fn end(self) -> void! {
+        // After an error PostgreSQL answers 'commit' by undoing everything, and does not call that an error.
+        if self.link.with(mut l => l.state) != "T" {
+            self.undo()
+            fail "postgres: a command in this transaction failed or ended it, so its changes were not kept"
+        }
+        self.script("commit")?
+    }
+    fn undo(self) { self.script("rollback") or self.link.with(mut l => l.close()) }
+}
+
+/// The text for the server, with $1, $2 ... where the values belong
+fn text_of(q: sql.Query) -> str => (0..q.texts.len()).map(i => if i == 0 { q.texts[0] } else { "${i}{q.texts[i]}" }).join("")
+fn quoted(name: str) -> str => "\"{name.replace("\"", "\"\"")}\""
+fn read<T>(text: str) -> T! {
+    let made: T! = json.parse(text)
+    match made {
+        ok(v) => return v
+        err(e) => fail "postgres: {"{e}".remove_prefix("json: ")}"
+    }
+}
+
+/// Opens a database: postgres.open("postgres://user:password@host/name")? Without an address the one in the setting DATABASE_URL is used, which can be in the file .env.
+/// The connection is encrypted and the server is checked, unless it is this computer or the address ends with ?sslmode=disable. 'trust' is the certificate of a server that uses its own, as PEM text.
+/// 'size' is the largest number of connections. 'timeout' is how many seconds a command may take, 0 is without end. 'wait' is how long to wait for a connection.
+pub fn open(url: str = "", size: int = 10, timeout: float = 30.0, wait: float = 10.0, trust: str = "") -> Db! {
+    let given = if url == "" { setting() } else { url }
+    if given == "" { fail "postgres: which database? Give its address, or put DATABASE_URL=postgres://... into a file named .env, which never belongs into git" }
+    if size < 1 { fail "postgres: 'size' has to be at least 1" }
+    let db = Db(at: address.parse(given, trust)?, pool: Shared(Pool()), size: size, timeout: timeout, wait: wait)
+    // A wrong address or password is noticed here and not later.
+    let ready: int = db.one("select 1")?
+    return db
+}
+fn setting() -> str {
+    if env.get("DATABASE_URL") == none { env.load() or 0 }
+    return (env.get("DATABASE_URL") or "").trim()
+}
+/// The code of an error from the database, "" if it has none: postgres.code("{e}") == "23505" means that the value already exists. PostgreSQL has a list of all codes.
+pub fn code(error: str) -> str {
+    let end = re.find_all(r"\(([0-9A-Z]{5})\)$", error)
+    return if error.starts_with("postgres: ") && !end.is_empty() { end[0].text.strip("()") } else { "" }
+}
